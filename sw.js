@@ -1,4 +1,4 @@
-const cacheName='wordmole-2.3';
+const cacheName='wordmole-2.3-online';
 const shell=['./','./index.html','./manifest.webmanifest','./icon192.png','./icon512.png','./apple.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(cacheName).then(c=>c.addAll(shell)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==cacheName).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));

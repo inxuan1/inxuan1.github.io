@@ -1435,6 +1435,72 @@ class Recognition{
   this.samples=[];
  }
 }
+// 浏览器原生联网识别：支持的浏览器免下载模型，微信等环境仍走上面的离线识别
+const NativeSR=window.SpeechRecognition||window.webkitSpeechRecognition;
+const isWeChat=()=>/MicroMessenger/i.test(navigator.userAgent);
+class NativeRecognition{
+ constructor(){this.online=true}
+ async start(){
+  if(!NativeSR||!navigator.mediaDevices?.getUserMedia){this.onerror('native-engine');return}
+  this.onphase('permission');askingMic=true;
+  try{
+   const stream=await navigator.mediaDevices.getUserMedia({audio:true,video:false});
+   if(this.closed){stream.getTracks().forEach(t=>t.stop());return}
+   askingMic=false;this.stream=stream;
+   const chunks=[];
+   if(window.MediaRecorder){
+    try{
+     const mime=MediaRecorder.isTypeSupported('audio/webm')?'audio/webm':'';
+     this.rec=new MediaRecorder(stream,mime?{mimeType:mime}:undefined);
+     this.rec.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data)};
+     this.rec.onstop=()=>{
+      if(!chunks.length)return;
+      const u=URL.createObjectURL(new Blob(chunks,{type:this.rec.mimeType||'audio/webm'}));
+      if(this.closed||!this.acceptClipUrl)URL.revokeObjectURL(u);
+      else this.acceptClipUrl(u);
+     };
+     this.rec.start();
+    }catch{this.rec=null}
+   }
+   const sr=new NativeSR();this.sr=sr;
+   sr.lang='en-US';sr.continuous=false;sr.interimResults=false;sr.maxAlternatives=1;
+   sr.onstart=()=>{if(!this.closed)this.onphase('ready')};
+   sr.onresult=e=>{
+    if(this.closed||this.gotResult)return;
+    const item=e.results?.[e.results.length-1]?.[0];
+    if(!item?.transcript?.trim())return;
+    this.gotResult=true;this.ending=true;this.onphase('checking');this.clearMic();
+    const conf=Number.isFinite(item.confidence)&&item.confidence>0?item.confidence:null;
+    this.onanswer(item.transcript.trim(),conf);
+   };
+   sr.onerror=e=>{
+    if(this.closed||this.gotResult)return;
+    this.gotResult=true;this.ending=true;this.clearMic();
+    const map={'not-allowed':'not-allowed','service-not-allowed':'not-allowed','audio-capture':'audio-capture','no-speech':'no-speech','network':'network'};
+    this.onerror(map[e.error]||'native-engine');
+   };
+   sr.onend=()=>{
+    if(this.closed||this.gotResult)return;
+    this.gotResult=true;this.ending=true;this.clearMic();this.onerror('no-speech');
+   };
+   sr.start();
+  }catch(e){if(!this.closed){askingMic=false;this.onerror(e.name==='NotAllowedError'?'not-allowed':'audio-capture')}}
+ }
+ stop(){
+  if(this.closed||this.ending)return;
+  this.ending=true;this.onphase('checking');
+  try{this.sr?.stop()}catch{this.gotResult=true;this.clearMic();this.onerror('no-speech')}
+ }
+ clearMic(){
+  if(this.rec&&this.rec.state!=='inactive')try{this.rec.stop()}catch{}
+  this.stream?.getTracks().forEach(t=>t.stop());
+ }
+ abort(){
+  this.closed=true;askingMic=false;
+  if(this.sr){try{this.sr.abort()}catch{}this.sr.onstart=this.sr.onresult=this.sr.onerror=this.sr.onend=null}
+  this.clearMic();
+ }
+}
 
 function unlock(){
  try{
@@ -6706,7 +6772,7 @@ function settings(){
  ${btn('applyGoal','保存计划','gold')}
  ${btn('importer',icon('book')+'导入与选择词库','soft')}
  ${btn('themes',icon('star')+'主题商店 · '+wallet()+' 星','soft')}
- ${btn('install','安装与升级 · 2.3','soft')}<p class="small">发音参考分按识别文本的匹配度和识别置信度估算，满分 100。无法评估每个音素。回听仅保留当前一次发音，换词时清除。语音识别使用 Vosk，模型与开源组件遵循 Apache 2.0 许可。</p></div>`,'report');
+ ${btn('install','安装与升级 · 2.3','soft')}<p class="small">发音参考分按识别文本的匹配度和识别置信度估算，满分 100。无法评估每个音素。回听仅保留当前一次发音，换词时清除。电脑与手机浏览器优先使用联网语音识别，无需下载模型；微信及其他不支持的浏览器使用 Vosk 离线识别，首次约需下载 47MB。离线模型与开源组件遵循 Apache 2.0 许可。</p></div>`,'report');
 }
 function importer(){
  popup('我的词库',`<div class="column setbody">
@@ -6775,28 +6841,33 @@ function install(){
  <p class="small">各设备独立存档。首次使用请允许麦克风，默读和拼写可随时使用。内置美式英语示范音和离线朗读引擎，导入的词也能读。</p></div>`,'report');
 }
 
-let clip=null,playing=null;
+let clip=null,clipUrl=null,playing=null;
 function stopPlayback(){if(playing){try{playing.stop()}catch{}playing=null}}
-function forgetClip(){stopPlayback();clip=null}
+function forgetClip(){stopPlayback();clip=null;if(clipUrl){URL.revokeObjectURL(clipUrl);clipUrl=null}}
 function listenMine(){
- if(!clip||!ctx)return;
+ if(!clip&&!clipUrl)return;
  stopMedia();unlock();
- const buf=ctx.createBuffer(1,clip.length,16000);buf.copyToChannel(clip,0);
- const src=ctx.createBufferSource();src.buffer=buf;src.connect(ctx.destination);playing=src;
  const b=$('[data-action=listenMine]');if(b)b.textContent='正在回听…';
- src.onended=()=>{if(playing===src)playing=null;if(b?.isConnected)b.textContent='听我的录音'};
+ const done=()=>{playing=null;if(b?.isConnected)b.textContent='听我的录音'};
+ let src;
+ if(clipUrl){
+  const a=new Audio(clipUrl);playing=a;a.onended=done;a.onerror=done;a.play().catch(done);return;
+ }
+ const buf=ctx.createBuffer(1,clip.length,16000);buf.copyToChannel(clip,0);
+ src=ctx.createBufferSource();src.buffer=buf;src.connect(ctx.destination);playing=src;
+ src.onended=done;
  src.start();
 }
 function replayStudy(slow){if(recognizer){stopListening();readView()}speak(session.w,slow)}
 function readView(){
  const s=session,r=recognizer,pass=s.status==='pass',done=s.status==='done';
  const mark=s.rated==null?'':`<strong class="rate" aria-label="发音参考分">发音参考分 ${s.rated}</strong>`;
- const mine=clip?btn('listenMine',icon('mic',21)+'听我的录音','soft'):'';
+ const mine=(clip||clipUrl)?btn('listenMine',icon('mic',21)+'听我的录音','soft'):'';
  let content='';
  if(r){
   const ready=r.phase==='ready',busy=r.phase==='checking';
   const label=ready?'正在听你说…':busy?'正在识别…':r.phase==='permission'?'等待麦克风授权':'正在准备…';
-  const msg=ready?(r.only?'本次可录音回听，评分暂时不可用':'现在请读英文，读完会自动判断'):busy?'马上就好':r.phase==='permission'?'请允许使用麦克风':'正在加载离线语音包，首次打开会稍久';
+  const msg=ready?(r.only?'本次可录音回听，评分暂时不可用':'现在请读英文，读完会自动判断'):busy?'马上就好':r.phase==='permission'?'请允许使用麦克风':r.online?'正在启动联网语音识别…':'正在加载离线语音包，首次打开需下载约 47MB，也可点「家长判定」';
   const meter=`<span class="mic-meter">${repeat(5,i=>`<i style="--weight:${[.45,.75,1,.75,.45][i]}"></i>`)}</span>`;
   content=`<p class="read-hint">${msg}</p>${btn('listen',meter+label,ready?'mint big':'gold big','',busy?'disabled':'')}${btn('cancelRead','取消','link')}`;
  }else if(pass||done){
@@ -6839,7 +6910,7 @@ function listen(){
  }
  stopMedia();forgetClip();unlock();s.status='idle';s.heard='';s.message='';s.rated=null;s.manual=false;
  try{
-  const r=new Recognition();recognizer=r;
+  const r=(!isWeChat()&&NativeSR)?new NativeRecognition():new Recognition();recognizer=r;
   r.onphase=phase=>{
    if(recognizer!==r)return;
    if(phase==='record-only')r.only=true;r.phase=phase;clearTimeout(listenTimer);
@@ -6850,10 +6921,11 @@ function listen(){
   r.onlevel=level=>{if(recognizer===r)$('.mic-meter')?.style.setProperty('--level',Math.min(1,Math.max(0,level/85)))};
   r.onerror=code=>{
    if(recognizer!==r)return;
-   const msg={'not-allowed':'请在设置中允许麦克风权限，再试一次','audio-capture':'麦克风没能启动，请检查权限和占用情况','no-match':'没听清，试着只读卡片上的英文','model':'离线识别未就绪，请重试','recognizer':'已录音，识别器未就绪，可回听或重试','native-engine':'设备识别组件未启动，请尝试回听录音','storage-full':'手机提示存储空间不足，可先回听录音','missing-files':'安装包缺少识别文件，请覆盖安装最新版','integrity':'模型文件校验失败，请用完整安装包更新','insecure':'请在 HTTPS 网页或安卓应用中使用跟读','network':'语音服务不可用，请使用离线版'};
+   const msg={'not-allowed':'请在设置中允许麦克风权限，再试一次','audio-capture':'麦克风没能启动，请检查权限和占用情况','no-match':'没听清，试着只读卡片上的英文','model':'离线识别未就绪，请重试或改用家长判定','recognizer':'已录音，识别器未就绪，可回听或重试','native-engine':'当前浏览器无法启动语音识别，请使用家长判定','storage-full':'手机提示存储空间不足，可先回听录音','missing-files':'安装包缺少识别文件，请覆盖安装最新版','integrity':'模型文件校验失败，请用完整安装包更新','insecure':'请在 HTTPS 网页或安卓应用中使用跟读','network':'联网语音服务暂不可用，请稍后重试或使用家长判定'};
    unread(msg[code]);
   };
   r.acceptClip=pcm=>{if(recognizer===r)clip=pcm};
+  r.acceptClipUrl=url=>{if(recognizer===r){clipUrl=url;readView()}else URL.revokeObjectURL(url)};
   r.onanswer=(text,conf)=>{
    if(recognizer!==r)return;
    if(!text||!text.trim()||text.indexOf('[unk]')!==-1){unread();return}
